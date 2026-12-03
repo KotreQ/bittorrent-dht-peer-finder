@@ -71,6 +71,9 @@ class _Reader:
         return self.take(int(length_digits))
 
     def read_list(self, depth: int, max_depth: int) -> list[Bencodable]:
+        if depth >= max_depth:
+            raise BencodeDecodingError(f"maximum nesting depth of {max_depth} exceeded")
+
         self.pos += 1  # skip b"l"
 
         items: list[Bencodable] = []
@@ -82,6 +85,9 @@ class _Reader:
         return items
 
     def read_dict(self, depth: int, max_depth: int) -> BencodableDict:
+        if depth >= max_depth:
+            raise BencodeDecodingError(f"maximum nesting depth of {max_depth} exceeded")
+
         self.pos += 1  # skip b"d"
 
         result: BencodableDict = {}
@@ -98,9 +104,6 @@ class _Reader:
         return result
 
     def read_value(self, depth: int, max_depth: int) -> Bencodable:
-        if depth > max_depth:
-            raise BencodeDecodingError(f"maximum nesting depth of {max_depth} exceeded")
-
         first_char = self.peek()
 
         if first_char == ord("i"):

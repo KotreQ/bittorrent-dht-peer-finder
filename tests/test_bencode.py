@@ -101,22 +101,38 @@ class TestDecode:
         assert list(result) == [b"a"]
 
     def test_nesting_at_depth_limit_is_accepted(self):
-        data = b"l" * 65 + b"e" * 65
+        data = b"l" * 64 + b"e" * 64
 
         expected = []
-        for _ in range(64):
+        for _ in range(63):
             expected = [expected]
 
         assert decode(data) == expected
 
     def test_nesting_past_depth_limit_is_rejected(self):
-        data = b"l" * 66 + b"e" * 66
+        data = b"l" * 65 + b"e" * 65
         with pytest.raises(BencodeDecodingError, match="nesting depth"):
             decode(data)
 
-    def test_custom_depth_limit(self):
+    def test_dicts_count_towards_the_depth_limit(self):
+        data = b"de"
+        expected = {}
+        for _ in range(63):
+            data = b"d1:a" + data + b"e"
+            expected = {b"a": expected}
+
+        assert decode(data) == expected  # 64 nested dicts are accepted
+
         with pytest.raises(BencodeDecodingError, match="nesting depth"):
-            decode(b"l1:ae", max_depth=0)
+            decode(b"d1:a" + data + b"e")  # 65th nested dict
+
+    def test_scalars_are_not_limited_by_max_depth(self):
+        assert decode(b"i1e", max_depth=0) == 1
+
+    def test_custom_depth_limit_applies_to_containers(self):
+        assert decode(b"le", max_depth=1) == []
+        with pytest.raises(BencodeDecodingError, match="nesting depth"):
+            decode(b"le", max_depth=0)
 
     def test_decoding_error_is_a_bencode_error_and_value_error(self):
         with pytest.raises(BencodeError):
@@ -138,6 +154,8 @@ class TestDecodeRejects:
             b"ie",
             b"1:",
             b"5:abc",
+            b"d1",
+            b"di1:i2ee",
             b"l",
             b"l1:a",
             b"d",
@@ -152,6 +170,8 @@ class TestDecodeRejects:
             b"i 1e",
             b"03:abc",
             b"d1:ai1e1:ai2ee",
+            b"i--1e",
+            b"i-1-2e",
             b"d1:ai1e",
         ],
     )
@@ -163,6 +183,43 @@ class TestDecodeRejects:
     def test_non_bytes_input_raises_type_error(self, data):
         with pytest.raises(TypeError):
             decode(data)
+
+
+class TestSpecVectors:
+    """Vectors from BEP 3, the BitTorrent protocol specification."""
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            (b"i3e", 3),
+            (b"i-3e", -3),
+            (b"0:", b""),
+            (b"4:spam", b"spam"),
+            (b"l4:spam4:eggse", [b"spam", b"eggs"]),
+            (b"d3:cow3:moo4:spam4:eggse", {b"cow": b"moo", b"spam": b"eggs"}),
+            (b"d4:spaml1:a1:be3:cow3:mooe", {b"spam": [b"a", b"b"], b"cow": b"moo"}),
+        ],
+    )
+    def test_decode(self, data, expected):
+        assert decode(data) == expected
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            (3, b"i3e"),
+            (-3, b"i-3e"),
+            (b"", b"0:"),
+            (b"spam", b"4:spam"),
+            ([b"spam", b"eggs"], b"l4:spam4:eggse"),
+            ({b"cow": b"moo", b"spam": b"eggs"}, b"d3:cow3:moo4:spam4:eggse"),
+            ({b"spam": [b"a", b"b"], b"cow": b"moo"}, b"d3:cow3:moo4:spaml1:a1:bee"),
+        ],
+    )
+    def test_encode(self, value, expected):
+        assert encode(value) == expected
+
+    def test_unsorted_dict_keys_are_accepted_on_decode(self):
+        assert decode(b"d1:bi1e1:ai2ee") == {b"b": 1, b"a": 2}
 
 
 class TestRoundTrip:
