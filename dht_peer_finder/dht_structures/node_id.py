@@ -1,7 +1,5 @@
 from typing import Self
 
-from ..utils.binary import bytes_xor
-
 NODE_ID_SIZE = 20
 
 
@@ -11,8 +9,9 @@ class NodeID:
         self.node_id = node_id
 
     def distance(self, other: Self):
-        byte_distance = bytes_xor(self.node_id, other.node_id)
-        return int.from_bytes(byte_distance, "big")
+        return int.from_bytes(self.node_id, "big") ^ int.from_bytes(
+            other.node_id, "big"
+        )
 
     def common_bits(self, other: Self):
         distance = self.distance(other)

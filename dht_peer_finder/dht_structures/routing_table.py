@@ -1,4 +1,4 @@
-from itertools import chain, islice
+from itertools import islice
 from typing import Callable, Iterable
 
 from ..dht_exceptions import *
@@ -69,18 +69,47 @@ class RoutingTable:
 
         return k_bucket.pop_nodes(inactive_nodes)
 
-    def iter_closest(self, node_id: NodeID) -> Iterable[NodeInfo]:
-        target_k_bucket_index = self._get_bucket_index(node_id)
+    def _bucket_distance_key(
+        self, k_bucket_index: int, target_node_id: NodeID
+    ) -> int:
+        node_id_bits = NODE_ID_SIZE * 8
 
-        for k_bucket_index in chain(
-            range(target_k_bucket_index, len(self.k_buckets)),
-            range(target_k_bucket_index - 1, -1, -1),
-        ):
-            for node_info in sorted(
+        # XOR of client and target: a node in bucket j shares bits 0..j-1 with the
+        # client, so those bits of the node's distance are exactly these bits.
+        client_target_xor = int.from_bytes(
+            self.client_node_id.node_id, "big"
+        ) ^ int.from_bytes(target_node_id.node_id, "big")
+
+        shift = node_id_bits - k_bucket_index
+        # keep bits 0..j-1 and zero the rest: the distance prefix shared by the bucket
+        distance_prefix = (client_target_xor >> shift) << shift
+
+        is_last_k_bucket = k_bucket_index == len(self.k_buckets) - 1
+        if is_last_k_bucket:
+            # the last bucket also accepts nodes closer than its own index, so bit j
+            # is not fixed there; only the shared prefix is a valid lower bound
+            return distance_prefix
+
+        # every node in a regular bucket differs from the client at bit j, so its
+        # distance has 1 ^ target_bit there instead of the client's target_bit
+        target_bit = (client_target_xor >> (shift - 1)) & 1
+        return distance_prefix | ((1 - target_bit) << (shift - 1))
+
+    def iter_closest(self, node_id: NodeID) -> Iterable[NodeInfo]:
+        # buckets cover disjoint distance ranges, so ordering them by their fixed
+        # prefix and then sorting each bucket gives the global distance order
+        k_bucket_indexes = sorted(
+            range(len(self.k_buckets)),
+            key=lambda k_bucket_index: self._bucket_distance_key(
+                k_bucket_index, node_id
+            ),
+        )
+
+        for k_bucket_index in k_bucket_indexes:
+            yield from sorted(
                 self.k_buckets[k_bucket_index].nodes,
                 key=lambda node_info: node_info.node_id.distance(node_id),
-            ):
-                yield node_info
+            )
 
     def get_closest(self, node_id: NodeID, max_count: int = 1) -> list[NodeInfo]:
         return list(islice(self.iter_closest(node_id), max_count))

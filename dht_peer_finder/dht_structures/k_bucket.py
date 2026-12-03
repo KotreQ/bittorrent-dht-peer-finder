@@ -16,8 +16,11 @@ class KBucket:
     def add_node(self, node: NodeInfo, *, accept_closer: bool = False):
         common_bits = self.client_node_id.common_bits(node.node_id)
 
-        if node in self.nodes:
-            return
+        # the node id is the identity; a known node that moved updates its address
+        for existing_node in self.nodes:
+            if existing_node.node_id == node.node_id:
+                existing_node.ip_addr_port = node.ip_addr_port
+                return
 
         if len(self.nodes) >= K_BUCKET_SIZE:
             raise KBucketSpaceError("Not space left in K-Bucket")
