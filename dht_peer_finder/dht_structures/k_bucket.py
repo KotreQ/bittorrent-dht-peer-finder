@@ -1,10 +1,18 @@
+from enum import Enum, auto
 from typing import Iterable
 
-from ..dht_exceptions import *
 from .node_id import NodeID
 from .node_info import NodeInfo
 
 K_BUCKET_SIZE = 20
+
+
+class AddResult(Enum):
+    ADDED = auto()
+    UPDATED = auto()
+    EXISTS = auto()
+    FULL = auto()
+    WRONG_BUCKET = auto()
 
 
 class KBucket:
@@ -13,25 +21,39 @@ class KBucket:
         self.common_bits = common_bits
         self.nodes: list[NodeInfo] = []
 
-    def add_node(self, node: NodeInfo, *, accept_closer: bool = False):
+    def add_node(
+        self, node: NodeInfo, *, accept_closer: bool = False
+    ) -> AddResult:
         common_bits = self.client_node_id.common_bits(node.node_id)
 
         # the node id is the identity; a known node that moved updates its address
-        for existing_node in self.nodes:
+        for index, existing_node in enumerate(self.nodes):
             if existing_node.node_id == node.node_id:
-                existing_node.ip_addr_port = node.ip_addr_port
-                return
+                if existing_node.ip_addr_port == node.ip_addr_port:
+                    return AddResult.EXISTS
+
+                self.nodes[index] = existing_node.with_address(node.ip_addr_port)
+                return AddResult.UPDATED
 
         if len(self.nodes) >= K_BUCKET_SIZE:
-            raise KBucketSpaceError("Not space left in K-Bucket")
+            return AddResult.FULL
 
         if common_bits < self.common_bits:
-            raise TooHighKBucketDistanceError("Not enough common bits in node id")
+            return AddResult.WRONG_BUCKET
 
         if common_bits > self.common_bits and not accept_closer:
-            raise TooLowKBucketDistanceError("Too much common bits in node id")
+            return AddResult.WRONG_BUCKET
 
         self.nodes.append(node)
+        return AddResult.ADDED
+
+    def mark_seen(self, node: NodeInfo) -> bool:
+        for index, existing_node in enumerate(self.nodes):
+            if existing_node.node_id == node.node_id:
+                self.nodes[index] = existing_node.touch()
+                return True
+
+        return False
 
     def pop_closer(self) -> list[NodeInfo]:
         closer_nodes: set[NodeInfo] = set()

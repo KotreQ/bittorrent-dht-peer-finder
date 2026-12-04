@@ -1,40 +1,48 @@
-import socket
-
-from ..utils.regex import IP_REGEX
+from dataclasses import dataclass, field
+from ipaddress import IPv4Address
 
 IP_ADDR_PORT_SIZE = 6
+_MIN_PORT = 1
+_MAX_PORT = 65535
 
 
+@dataclass(frozen=True, slots=True)
 class IpAddrPort:
-    def __init__(self, ip: str, port: int):
-        ip_match = IP_REGEX.match(ip)
-        assert ip_match
+    ip: IPv4Address | str
+    port: int = field(compare=True)
 
-        self.ip = list(map(int, ip_match.groups()))
-        self.port = port
+    def __post_init__(self):
+        # normalise a dotted string to IPv4Address so equality and hashing are stable
+        if isinstance(self.ip, str):
+            object.__setattr__(self, "ip", IPv4Address(self.ip))
+
+        elif not isinstance(self.ip, IPv4Address):
+            raise ValueError(f"invalid ip address: {self.ip!r}")
+
+        if isinstance(self.port, bool) or not isinstance(self.port, int):
+            raise ValueError(f"port must be an int, got {type(self.port).__name__}")
+
+        if not _MIN_PORT <= self.port <= _MAX_PORT:
+            raise ValueError(f"port out of range: {self.port}")
 
     @classmethod
     def from_compact(cls, compact: bytes):
-        assert len(compact) == IP_ADDR_PORT_SIZE
+        if len(compact) != IP_ADDR_PORT_SIZE:
+            raise ValueError(
+                f"compact address must be {IP_ADDR_PORT_SIZE} bytes, "
+                f"got {len(compact)}"
+            )
+
         return cls(
-            socket.inet_ntop(socket.AF_INET, compact[:4]),
+            IPv4Address(compact[:4]),
             int.from_bytes(compact[4:], "big"),
         )
 
     def to_compact(self) -> bytes:
-        ip_packed = socket.inet_pton(socket.AF_INET, ".".join(map(str, self.ip)))
-        port_packed = self.port.to_bytes(2, "big")
-        return ip_packed + port_packed
+        return self.ip.packed + self.port.to_bytes(2, "big")
 
-    def to_tuple(self):
-        return ".".join(map(str, self.ip)), self.port
+    def to_tuple(self) -> tuple[str, int]:
+        return str(self.ip), self.port
 
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, self.__class__):
-            raise TypeError(
-                f"Object: {other!r} is of invalid type: {type(other).__name__}"
-            )
-        return self.ip == other.ip and self.port == other.port
-
-    def __hash__(self) -> int:
-        return hash(self.to_tuple())
+    def __str__(self) -> str:
+        return f"{self.ip}:{self.port}"

@@ -1,8 +1,7 @@
 from itertools import islice
 from typing import Callable, Iterable
 
-from ..dht_exceptions import *
-from .k_bucket import KBucket
+from .k_bucket import AddResult, KBucket
 from .node_id import NODE_ID_SIZE, NodeID
 from .node_info import NodeInfo
 
@@ -43,20 +42,32 @@ class RoutingTable:
 
         k_bucket = self.k_buckets[k_bucket_index]
 
-        try:
-            k_bucket.add_node(node_info, accept_closer=is_last_bucket)
-        except KBucketSpaceError:
+        result = k_bucket.add_node(node_info, accept_closer=is_last_bucket)
+
+        if result is AddResult.FULL:
             if is_last_bucket:
                 self._add_bucket()
                 self.add_node(node_info)  # retry after adding new k-bucket
-            else:
-                if self.purge_k_bucket(k_bucket):
-                    k_bucket.add_node(node_info)  # retry if purged any nodes
+            elif self.purge_k_bucket(k_bucket):
+                k_bucket.add_node(node_info)  # retry if purged any nodes
+
+        elif result is AddResult.WRONG_BUCKET:
+            raise ValueError(
+                f"node {node_info.node_id!r} does not belong in bucket "
+                f"{k_bucket_index}"
+            )
 
     def remove_nodes(self, node_ids: Iterable[NodeID]):
         node_ids = set(node_ids)
         for k_bucket in self.k_buckets:
             k_bucket.pop_nodes(node_ids)
+
+    def mark_seen(self, node_info: NodeInfo) -> bool:
+        for k_bucket in self.k_buckets:
+            if k_bucket.mark_seen(node_info):
+                return True
+
+        return False
 
     def purge_k_bucket(self, k_bucket: KBucket) -> list[NodeInfo]:
         nodes = k_bucket.nodes

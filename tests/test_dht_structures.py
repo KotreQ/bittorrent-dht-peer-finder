@@ -1,4 +1,16 @@
-from dht_peer_finder.dht_structures import IpAddrPort, NodeID, NodeInfo, RoutingTable
+from dataclasses import FrozenInstanceError
+from ipaddress import IPv4Address
+
+import pytest
+
+from dht_peer_finder.dht_structures import (
+    AddResult,
+    IpAddrPort,
+    KBucket,
+    NodeID,
+    NodeInfo,
+    RoutingTable,
+)
 
 
 def make_node(node_byte: bytes, ip: str, port: int) -> NodeInfo:
@@ -43,8 +55,8 @@ class TestRoutingTableIdentity:
         node = make_node(b"\x01", "10.0.0.1", 1000)
 
         table.add_node(node)
-        node.ip_addr_port = IpAddrPort("10.0.0.2", 2000)
-        table.remove_nodes([node])
+        table.add_node(make_node(b"\x01", "10.0.0.2", 2000))
+        table.remove_nodes([node])  # stale address, same node id
 
         assert table.get_all_nodes() == []
 
@@ -142,3 +154,151 @@ class TestClosestOrdering:
 
         for target in targets:
             assert list(table.iter_closest(target)) == brute_force_order(table, target)
+
+
+class TestNodeID:
+    def test_rejects_wrong_length(self):
+        with pytest.raises(ValueError):
+            NodeID(bytes(19))
+
+    def test_rejects_non_bytes(self):
+        with pytest.raises(ValueError):
+            NodeID("0" * 20)  # type: ignore[arg-type]
+
+    def test_is_frozen(self):
+        node_id = NodeID(bytes(20))
+        with pytest.raises(FrozenInstanceError):
+            node_id.node_id = bytes(20)  # type: ignore[misc]
+
+    def test_equality_with_foreign_type_is_false(self):
+        assert (NodeID(bytes(20)) == bytes(20)) is False
+
+    def test_distance_and_common_bits(self):
+        zero = NodeID(bytes(20))
+        high_bit = NodeID(b"\x80" + bytes(19))
+        assert zero.distance(high_bit) == 1 << 159
+        assert zero.common_bits(high_bit) == 0
+        assert zero.common_bits(zero) == 160
+
+    def test_repr_is_hex(self):
+        assert repr(NodeID(bytes(20))) == "NodeID(" + "00" * 20 + ")"
+
+
+class TestIpAddrPort:
+    def test_normalises_dotted_string(self):
+        addr = IpAddrPort("10.0.0.1", 6881)
+        assert addr.ip == IPv4Address("10.0.0.1")
+        assert addr.to_tuple() == ("10.0.0.1", 6881)
+        assert str(addr) == "10.0.0.1:6881"
+
+    def test_compact_round_trip(self):
+        addr = IpAddrPort("192.168.1.20", 51413)
+        assert IpAddrPort.from_compact(addr.to_compact()) == addr
+
+    def test_invalid_values_raise_value_error(self):
+        with pytest.raises(ValueError):
+            IpAddrPort("999.0.0.1", 1)
+        with pytest.raises(ValueError):
+            IpAddrPort("10.0.0.1", 0)
+        with pytest.raises(ValueError):
+            IpAddrPort("10.0.0.1", 65536)
+        with pytest.raises(ValueError):
+            IpAddrPort("10.0.0.1", True)
+        with pytest.raises(ValueError):
+            IpAddrPort.from_compact(bytes(5))
+
+    def test_equality_with_foreign_type_is_false(self):
+        assert (IpAddrPort("10.0.0.1", 1) == ("10.0.0.1", 1)) is False
+
+
+class TestNodeInfoV2:
+    def test_is_frozen(self):
+        info = make_node(b"\x01", "10.0.0.1", 1000)
+        with pytest.raises(FrozenInstanceError):
+            info.ip_addr_port = IpAddrPort("10.0.0.2", 2000)  # type: ignore[misc]
+
+    def test_touch_returns_a_new_value_with_monotonic_time(self):
+        info = make_node(b"\x01", "10.0.0.1", 1000)
+        touched = info.touch()
+
+        assert touched is not info
+        assert info.last_seen_time == 0.0
+        assert touched.last_seen_time > 0.0
+        assert 0.0 <= touched.get_seen_time_delta() < 1.0
+
+    def test_with_address_keeps_identity_and_last_seen(self):
+        info = make_node(b"\x01", "10.0.0.1", 1000).touch()
+        moved = info.with_address(IpAddrPort("10.0.0.2", 2000))
+
+        assert moved.node_id == info.node_id
+        assert moved.ip_addr_port == IpAddrPort("10.0.0.2", 2000)
+        assert moved.last_seen_time == info.last_seen_time
+
+    def test_compact_round_trip(self):
+        info = make_node(b"\x01", "10.0.0.1", 1000)
+        compact = info.to_compact()
+
+        assert len(compact) == 26
+        assert NodeInfo.from_compact(compact) == info
+        assert NodeInfo.from_compact_list(compact * 2) == [info, info]
+
+    def test_malformed_compact_data_raises_value_error(self):
+        with pytest.raises(ValueError):
+            NodeInfo.from_compact(bytes(25))
+        with pytest.raises(ValueError):
+            NodeInfo.from_compact_list(bytes(27))
+
+
+class TestKBucketAddResult:
+    def make_bucket(self, common_bits: int = 0) -> KBucket:
+        return KBucket(NodeID(bytes(20)), common_bits)
+
+    def test_added_and_exists(self):
+        bucket = self.make_bucket()
+        node = node_with_bits([0], 1000)
+
+        assert bucket.add_node(node) is AddResult.ADDED
+        assert bucket.add_node(node) is AddResult.EXISTS
+        assert len(bucket.nodes) == 1
+
+    def test_updated_on_address_change(self):
+        bucket = self.make_bucket()
+        bucket.add_node(node_with_bits([0], 1000))
+        moved = node_with_bits([0], 2000)
+
+        assert bucket.add_node(moved) is AddResult.UPDATED
+        assert len(bucket.nodes) == 1
+        assert bucket.nodes[0].ip_addr_port.port == 2000
+
+    def test_full_when_at_capacity(self):
+        bucket = self.make_bucket()
+        for i in range(20):
+            extra_bits = [10 + j for j in range(5) if (i >> j) & 1]
+            assert bucket.add_node(node_with_bits([0] + extra_bits, 3000 + i)) is AddResult.ADDED
+
+        extra_bits = [10 + j for j in range(5) if (20 >> j) & 1]
+        assert bucket.add_node(node_with_bits([0] + extra_bits, 4000)) is AddResult.FULL
+
+    def test_wrong_bucket_for_farther_and_closer_nodes(self):
+        bucket = self.make_bucket(common_bits=3)
+
+        assert bucket.add_node(node_with_bits([1], 1000)) is AddResult.WRONG_BUCKET
+        assert bucket.add_node(node_with_bits([5], 1001)) is AddResult.WRONG_BUCKET
+        assert bucket.add_node(node_with_bits([3], 1002)) is AddResult.ADDED
+
+    def test_accept_closer_allows_closer_nodes(self):
+        bucket = self.make_bucket(common_bits=3)
+        assert (
+            bucket.add_node(node_with_bits([5], 1000), accept_closer=True)
+            is AddResult.ADDED
+        )
+
+    def test_mark_seen_replaces_the_entry(self):
+        bucket = self.make_bucket()
+        node = node_with_bits([0], 1000)
+        bucket.add_node(node)
+
+        assert bucket.mark_seen(node) is True
+        assert bucket.nodes[0] is not node
+        assert bucket.nodes[0].last_seen_time > 0
+        assert bucket.mark_seen(node_with_bits([1], 1001)) is False

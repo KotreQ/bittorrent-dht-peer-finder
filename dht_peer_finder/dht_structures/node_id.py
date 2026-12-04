@@ -1,30 +1,34 @@
+from dataclasses import dataclass, field
 from typing import Self
 
 NODE_ID_SIZE = 20
+NODE_ID_BITS = NODE_ID_SIZE * 8
 
 
+@dataclass(frozen=True, slots=True)
 class NodeID:
-    def __init__(self, node_id: bytes):
-        assert len(node_id) == NODE_ID_SIZE
-        self.node_id = node_id
+    node_id: bytes
+    _value: int = field(init=False, repr=False, compare=False)
 
-    def distance(self, other: Self):
-        return int.from_bytes(self.node_id, "big") ^ int.from_bytes(
-            other.node_id, "big"
-        )
-
-    def common_bits(self, other: Self):
-        distance = self.distance(other)
-        distance_bits = distance.bit_length()
-        common_bits = NODE_ID_SIZE * 8 - distance_bits
-        return common_bits
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, self.__class__):
-            raise TypeError(
-                f"Object: {other!r} is of invalid type: {type(other).__name__}"
+    def __post_init__(self):
+        if not isinstance(self.node_id, bytes):
+            raise ValueError(
+                f"node id must be bytes, got {type(self.node_id).__name__}"
             )
-        return self.node_id == other.node_id
 
-    def __hash__(self) -> int:
-        return hash(self.node_id)
+        if len(self.node_id) != NODE_ID_SIZE:
+            raise ValueError(
+                f"node id must be {NODE_ID_SIZE} bytes, got {len(self.node_id)}"
+            )
+
+        # cached because distance() is called for every comparison and sort key
+        object.__setattr__(self, "_value", int.from_bytes(self.node_id, "big"))
+
+    def distance(self, other: Self) -> int:
+        return self._value ^ other._value
+
+    def common_bits(self, other: Self) -> int:
+        return NODE_ID_BITS - self.distance(other).bit_length()
+
+    def __repr__(self) -> str:
+        return f"NodeID({self.node_id.hex()})"

@@ -203,7 +203,7 @@ class BitTorrentDHTClient:
             ping_request.wait()
             ping_success, _ = ping_request.get_result()
             if ping_success:
-                node.update_seen_time()
+                self.routing_table.mark_seen(node)
             is_online.append(ping_success)
 
         return is_online
