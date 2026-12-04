@@ -56,7 +56,7 @@ class TestRoutingTableIdentity:
 
         table.add_node(node)
         table.add_node(make_node(b"\x01", "10.0.0.2", 2000))
-        table.remove_nodes([node])  # stale address, same node id
+        table.remove_nodes([node.node_id])  # stale address, same node id
 
         assert table.get_all_nodes() == []
 
@@ -302,3 +302,82 @@ class TestKBucketAddResult:
         assert bucket.nodes[0] is not node
         assert bucket.nodes[0].last_seen_time > 0
         assert bucket.mark_seen(node_with_bits([1], 1001)) is False
+
+
+class TestRoutingTableOutcomes:
+    def fill_bucket_0(self, table: RoutingTable) -> None:
+        for i in range(20):
+            extra_bits = [10 + j for j in range(5) if (i >> j) & 1]
+            assert (
+                table.add_node(node_with_bits([0] + extra_bits, 3000 + i))
+                is AddResult.ADDED
+            )
+
+    def test_add_returns_added_updated_and_exists(self):
+        table = RoutingTable(NodeID(bytes(20)))
+        node = node_with_bits([0], 1000)
+
+        assert table.add_node(node) is AddResult.ADDED
+        assert table.add_node(node) is AddResult.EXISTS
+        assert table.add_node(node_with_bits([0], 2000)) is AddResult.UPDATED
+
+    def test_full_bucket_returns_full_and_keeps_the_table_unchanged(self):
+        table = RoutingTable(NodeID(bytes(20)))
+        self.fill_bucket_0(table)
+
+        result = table.add_node(node_with_bits([0, 20], 4000))
+
+        assert result is AddResult.FULL
+        assert len(table) == 20
+        assert len(table.k_buckets) == 2
+        assert [len(bucket) for bucket in table.k_buckets] == [20, 0]
+
+    def test_eviction_candidates_are_least_recently_seen_first(self):
+        table = RoutingTable(NodeID(bytes(20)))
+        self.fill_bucket_0(table)
+
+        seen_node = table.get_all_nodes()[-1]
+        assert table.mark_seen(seen_node) is True
+
+        candidates = table.eviction_candidates(0)
+
+        assert len(candidates) == 20
+        assert candidates[-1].node_id == seen_node.node_id
+
+    def test_eviction_and_retry_adds_the_node(self):
+        table = RoutingTable(NodeID(bytes(20)))
+        self.fill_bucket_0(table)
+        node = node_with_bits([0, 20], 4000)
+
+        assert table.add_node(node) is AddResult.FULL
+
+        dead = table.eviction_candidates(0)[0]
+        assert table.remove_nodes([dead.node_id]) == 1
+        assert table.add_node(node) is AddResult.ADDED
+        assert len(table) == 20
+
+    def test_remove_nodes_accepts_ids_and_returns_the_count(self):
+        table = RoutingTable(NodeID(bytes(20)))
+        nodes = [node_with_bits([0, 10 + j], 1000 + j) for j in range(3)]
+        for node in nodes:
+            table.add_node(node)
+
+        removed = table.remove_nodes(node.node_id for node in nodes[:2])
+
+        assert removed == 2
+        assert [node.node_id for node in table] == [nodes[2].node_id]
+
+    def test_len_and_iteration_cover_every_bucket(self):
+        table = RoutingTable(NodeID(bytes(20)))
+        self.fill_bucket_0(table)
+        table.add_node(node_with_bits([0, 20], 4000))  # splits, then FULL
+        table.add_node(node_with_bits([1], 5000))      # fills the new bucket
+
+        assert len(table) == 21
+        assert len(list(table)) == 21
+        assert len(list(table.iter_buckets())) == 2
+
+    def test_eviction_candidates_rejects_unknown_bucket(self):
+        table = RoutingTable(NodeID(bytes(20)))
+        with pytest.raises(IndexError):
+            table.eviction_candidates(1)

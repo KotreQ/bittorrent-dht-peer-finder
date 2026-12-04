@@ -1,5 +1,5 @@
 from enum import Enum, auto
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from .node_id import NodeID
 from .node_info import NodeInfo
@@ -20,6 +20,12 @@ class KBucket:
         self.client_node_id = client_node_id
         self.common_bits = common_bits
         self.nodes: list[NodeInfo] = []
+
+    def __len__(self) -> int:
+        return len(self.nodes)
+
+    def __iter__(self) -> Iterator[NodeInfo]:
+        yield from self.nodes
 
     def add_node(
         self, node: NodeInfo, *, accept_closer: bool = False
@@ -54,6 +60,15 @@ class KBucket:
                 return True
 
         return False
+
+    def remove_nodes(self, node_ids: Iterable[NodeID]) -> int:
+        node_ids = set(node_ids)
+        kept_nodes = [
+            node for node in self.nodes if node.node_id not in node_ids
+        ]
+        removed = len(self.nodes) - len(kept_nodes)
+        self.nodes = kept_nodes
+        return removed
 
     def pop_closer(self) -> list[NodeInfo]:
         closer_nodes: set[NodeInfo] = set()

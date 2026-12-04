@@ -17,7 +17,14 @@ from .dht_packets import (
     KRPCQueryPacket,
     KRPCResponsePacket,
 )
-from .dht_structures import NODE_ID_SIZE, IpAddrPort, NodeID, NodeInfo, RoutingTable
+from .dht_structures import (
+    NODE_ID_SIZE,
+    AddResult,
+    IpAddrPort,
+    NodeID,
+    NodeInfo,
+    RoutingTable,
+)
 from .utils.request import Request, RequestHandler, TimedRequest
 
 RECEIVE_BUFFER_SIZE = 65536
@@ -48,9 +55,7 @@ class BitTorrentDHTClient:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("", 0))
 
-        self.routing_table = RoutingTable(
-            self.node_id, active_node_checker=self.check_nodes_connectivity
-        )
+        self.routing_table = RoutingTable(self.node_id)
 
         self.request_handler = RequestHandler()
 
@@ -65,7 +70,7 @@ class BitTorrentDHTClient:
             except KRPCRequestError:
                 continue
             bootstrap_node_info = NodeInfo(node_id, bootstrap_addr)
-            self.routing_table.add_node(bootstrap_node_info)
+            self.add_node(bootstrap_node_info)
 
         try:
             self.import_cache()
@@ -208,6 +213,26 @@ class BitTorrentDHTClient:
 
         return is_online
 
+    def add_node(self, node_info: NodeInfo) -> AddResult:
+        result = self.routing_table.add_node(node_info)
+        if result is not AddResult.FULL:
+            return result
+
+        k_bucket_index = self.routing_table.bucket_index(node_info.node_id)
+        candidates = self.routing_table.eviction_candidates(k_bucket_index)
+        is_online = self.check_nodes_connectivity(candidates, strict_check=True)
+        dead_node_ids = [
+            node.node_id
+            for node, online in zip(candidates, is_online)
+            if not online
+        ]
+
+        if not dead_node_ids:
+            return result  # every node in the bucket answered; the new node is dropped
+
+        self.routing_table.remove_nodes(dead_node_ids)
+        return self.routing_table.add_node(node_info)
+
     def purge_routing_table(self):
         nodes = self.routing_table.get_all_nodes()
 
@@ -217,7 +242,9 @@ class BitTorrentDHTClient:
             if not is_active:
                 inactive_nodes.append(node)
 
-        self.routing_table.remove_nodes(inactive_nodes)
+        self.routing_table.remove_nodes(
+            node.node_id for node in inactive_nodes
+        )
 
     def get_addr_nodeid(self, addr: IpAddrPort) -> NodeID:
         ping_request = self.send_krpc_request(
@@ -272,7 +299,9 @@ class BitTorrentDHTClient:
                 received_nodes = NodeInfo.from_compact_list(
                     response_packet.return_values[b"nodes"]
                 )
-                for request_node in received_nodes:
-                    self.routing_table.add_node(request_node)
+                for received_node in received_nodes:
+                    self.add_node(received_node)
 
-            self.routing_table.remove_nodes(stale_nodes)
+            self.routing_table.remove_nodes(
+                node.node_id for node in stale_nodes
+            )
