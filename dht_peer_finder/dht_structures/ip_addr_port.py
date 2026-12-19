@@ -2,7 +2,8 @@ from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 
 IP_ADDR_PORT_SIZE = 6
-_MIN_PORT = 1
+# port 0 appears on the wire and is not a usable destination, but must parse
+_MIN_PORT = 0
 _MAX_PORT = 65535
 
 

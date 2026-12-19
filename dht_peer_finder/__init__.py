@@ -5,8 +5,10 @@ from collections import deque
 from random import randbytes
 from typing import Iterable
 
+from .bootstrap_nodes import load_bootstrap_nodes
 from .dht_exceptions import KRPCPacketError, KRPCRequestError
 from .dht_packets import (
+    KRPCErrorPacket,
     KRPCFindNodeQueryPacket,
     KRPCFindNodeResponsePacket,
     KRPCMethodType,
@@ -29,11 +31,8 @@ from .utils.request import Request, RequestHandler, TimedRequest
 
 RECEIVE_BUFFER_SIZE = 65536
 
-BITTORRENT_BOOTSTRAP_ADDRS = [
-    ("router.bittorrent.com", 6881),
-    ("router.utorrent.com", 6881),
-    ("dht.transmissionbt.com", 6881),
-]
+# loaded from dht_peer_finder/bootstrap_nodes.txt so it can be edited without code
+BITTORRENT_BOOTSTRAP_ADDRS = load_bootstrap_nodes()
 
 
 REQUEST_TIMEOUT = 2
@@ -85,15 +84,30 @@ class BitTorrentDHTClient:
         # purge once again after bootstrap
         self.purge_routing_table()
 
-        self.export_cache()
+        # never overwrite a good cache with an empty table (network failure)
+        if len(self.routing_table) > 0:
+            self.export_cache()
 
     def export_cache(self, path: str = DEFAULT_CACHE_PATH):
         if os.path.isdir(path):
             raise IsADirectoryError(path)
 
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(self.routing_table.export_data())
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+
+        tmp_path = f"{path}.tmp"
+
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(self.routing_table.export_data())
+                f.flush()
+                os.fsync(f.fileno())
+
+            # atomic replace: a crash cannot leave a half-written cache
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
 
     def import_cache(self, path: str = DEFAULT_CACHE_PATH):
         with open(path, "rb") as f:
@@ -132,6 +146,12 @@ class BitTorrentDHTClient:
                     krpc_packet.transaction_id,
                 )
 
+            case _:
+                # BEP 5: answer unimplemented methods with error 204, not silence
+                response_packet = KRPCErrorPacket(
+                    204, "Method Unknown", krpc_packet.transaction_id
+                )
+
         self.sock.sendto(response_packet.to_bencoded(), addr.to_tuple())
 
     def listener_worker(self):
@@ -141,48 +161,57 @@ class BitTorrentDHTClient:
             except OSError:
                 continue
 
-            recv_addr = IpAddrPort(*recv_addr)
+            # one bad datagram must never kill discovery for the whole client
+            self.handle_datagram(recv_data, IpAddrPort(*recv_addr))
 
-            try:
-                recv_krpc_packet = KRPCPacket.from_bencoded(recv_data)
-            except KRPCPacketError:
-                continue
+    def handle_datagram(self, recv_data: bytes, recv_addr: IpAddrPort):
+        try:
+            self._handle_datagram(recv_data, recv_addr)
+        except Exception:
+            pass
 
-            transaction_requests = self.request_handler.to_dict(
-                lambda request: request.input_data[0].transaction_id
-            ).get(recv_krpc_packet.transaction_id, [])
+    def _handle_datagram(self, recv_data: bytes, recv_addr: IpAddrPort):
+        try:
+            recv_krpc_packet = KRPCPacket.from_bencoded(recv_data)
+        except KRPCPacketError:
+            return
 
-            match recv_krpc_packet.PACKET_TYPE:
-                case KRPCPacketType.RESPONSE:
-                    for unresolved_request in transaction_requests:
-                        request_packet, request_addr = unresolved_request.input_data
+        transaction_requests = self.request_handler.to_dict(
+            lambda request: request.input_data[0].transaction_id
+        ).get(recv_krpc_packet.transaction_id, [])
 
-                        if recv_addr == request_addr:
-                            try:
-                                # check if packet is of valid type
-                                required_response_type = KRPCResponsePacket.create_type(
-                                    request_packet.METHOD_TYPE
-                                )
-                                recv_krpc_packet = required_response_type.from_bencoded(
-                                    recv_data
-                                )
-                                success = True
-                            except KRPCPacketError:
-                                success = False
+        match recv_krpc_packet.PACKET_TYPE:
+            case KRPCPacketType.RESPONSE:
+                for unresolved_request in transaction_requests:
+                    request_packet, request_addr = unresolved_request.input_data
 
-                            unresolved_request.resolve(recv_krpc_packet, success)
-                            break
+                    if recv_addr == request_addr:
+                        try:
+                            # check if packet is of valid type
+                            required_response_type = KRPCResponsePacket.create_type(
+                                request_packet.METHOD_TYPE
+                            )
+                            recv_krpc_packet = required_response_type.from_bencoded(
+                                recv_data
+                            )
+                            success = True
+                        except KRPCPacketError:
+                            success = False
 
-                case KRPCPacketType.ERROR:
-                    for unresolved_request in transaction_requests:
-                        request_packet, request_addr = unresolved_request.input_data
+                        unresolved_request.resolve(recv_krpc_packet, success)
+                        break
 
-                        if recv_addr == request_addr:
-                            unresolved_request.resolve(recv_krpc_packet, False)
-                            break
+            case KRPCPacketType.ERROR:
+                for unresolved_request in transaction_requests:
+                    request_packet, request_addr = unresolved_request.input_data
 
-                case KRPCPacketType.QUERY:
-                    self.resolve_krpc_query(recv_krpc_packet, recv_addr)
+                    if recv_addr == request_addr:
+                        unresolved_request.resolve(recv_krpc_packet, False)
+                        break
+
+            case KRPCPacketType.QUERY:
+                self.resolve_krpc_query(recv_krpc_packet, recv_addr)
+
 
     def check_nodes_connectivity(
         self, nodes: Iterable[NodeInfo], *, strict_check: bool = False
