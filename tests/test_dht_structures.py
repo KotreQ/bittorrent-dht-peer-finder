@@ -195,11 +195,15 @@ class TestIpAddrPort:
         addr = IpAddrPort("192.168.1.20", 51413)
         assert IpAddrPort.from_compact(addr.to_compact()) == addr
 
+    def test_port_zero_is_parsed_from_the_wire(self):
+        addr = IpAddrPort.from_compact(bytes(4) + bytes(2))
+        assert addr.port == 0
+
     def test_invalid_values_raise_value_error(self):
         with pytest.raises(ValueError):
             IpAddrPort("999.0.0.1", 1)
         with pytest.raises(ValueError):
-            IpAddrPort("10.0.0.1", 0)
+            IpAddrPort("10.0.0.1", -1)
         with pytest.raises(ValueError):
             IpAddrPort("10.0.0.1", 65536)
         with pytest.raises(ValueError):
