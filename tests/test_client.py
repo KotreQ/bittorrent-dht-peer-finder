@@ -97,3 +97,18 @@ class TestCacheExport:
         client.export_cache(str(cache_path))
 
         assert cache_path.read_bytes() == b""
+
+
+class TestImportCache:
+    def test_returns_saved_nodes_and_loads_them(self, tmp_path: Path):
+        from dht_peer_finder.dht_structures import NodeInfo
+
+        client = make_client()
+        node = NodeInfo(NodeID(b"\x02" * 20), IpAddrPort("10.0.0.1", 6881))
+        cache_path = tmp_path / "cache.bin"
+        cache_path.write_bytes(node.to_compact())
+
+        saved = client.import_cache(str(cache_path))
+
+        assert saved == [node]
+        assert client.routing_table.get_all_nodes() == [node]

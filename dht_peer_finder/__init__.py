@@ -60,23 +60,28 @@ class BitTorrentDHTClient:
 
         threading.Thread(target=self.listener_worker, daemon=True).start()
 
-        for bootstrap_addr in BITTORRENT_BOOTSTRAP_ADDRS:
-            bootstrap_addr = IpAddrPort(
-                socket.gethostbyname(bootstrap_addr[0]), bootstrap_addr[1]
-            )
-            try:
-                node_id = self.get_addr_nodeid(bootstrap_addr)
-            except KRPCRequestError:
-                continue
-            bootstrap_node_info = NodeInfo(node_id, bootstrap_addr)
-            self.add_node(bootstrap_node_info)
-
+        # saved nodes are the primary seed: they are known peers, while the
+        # bootstrap hostnames may be dead or unreachable from this network
+        self.cached_node_count = 0
+        saved_nodes: list[NodeInfo] = []
         try:
-            self.import_cache()
+            saved_nodes = self.import_cache()
         except FileNotFoundError:
             pass
+        self.cached_node_count = len(saved_nodes)
 
-        # purge after importing
+        # ping both the hosts from bootstrap_nodes.txt and every saved address;
+        # a saved node may be dropped by the routing table because its id no
+        # longer fits, but its address is still a valid bootstrap target
+        seed_addrs = self._resolve_bootstrap_addrs() + [
+            node.ip_addr_port for node in saved_nodes
+        ]
+        seed_addrs = list(dict.fromkeys(seed_addrs))
+
+        for node_info in self._ping_addrs_nodeids(seed_addrs):
+            self.add_node(node_info)
+
+        # purge after importing the cache and seeding the bootstrap nodes
         self.purge_routing_table()
 
         self.bootstrap()
@@ -109,9 +114,57 @@ class BitTorrentDHTClient:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
 
-    def import_cache(self, path: str = DEFAULT_CACHE_PATH):
+    def import_cache(self, path: str = DEFAULT_CACHE_PATH) -> list[NodeInfo]:
         with open(path, "rb") as f:
-            self.routing_table.import_data(f.read())
+            nodes = NodeInfo.from_compact_list(f.read())
+
+        for node_info in nodes:
+            self.routing_table.add_node(node_info)
+
+        return nodes
+
+    def _resolve_bootstrap_addrs(self) -> list[IpAddrPort]:
+        addrs: list[IpAddrPort] = []
+
+        for host, port in BITTORRENT_BOOTSTRAP_ADDRS:
+            try:
+                addrinfos = socket.getaddrinfo(
+                    host, port, socket.AF_INET, socket.SOCK_DGRAM
+                )
+            except OSError:
+                continue
+
+            # a hostname can resolve to several A records; some nodes behind it
+            # may be dead while others answer, so collect every distinct address
+            for *_, sockaddr in addrinfos:
+                addrs.append(IpAddrPort(sockaddr[0], port))
+
+        return addrs
+
+    def _ping_addrs_nodeids(self, addrs: Iterable[IpAddrPort]) -> list[NodeInfo]:
+        # send every ping first so one 2-second timeout covers the whole batch
+        requests = [
+            (
+                addr,
+                self.send_krpc_request(
+                    KRPCPingQueryPacket({b"id": self.node_id.node_id}, None),
+                    addr,
+                ),
+            )
+            for addr in addrs
+        ]
+
+        nodes: list[NodeInfo] = []
+
+        for addr, request in requests:
+            request.wait()
+            success, response = request.get_result()
+            if not success:
+                continue
+
+            nodes.append(NodeInfo(NodeID(response.return_values[b"id"]), addr))
+
+        return nodes
 
     def send_krpc_request(
         self, krpc_packet: KRPCQueryPacket, addr: IpAddrPort

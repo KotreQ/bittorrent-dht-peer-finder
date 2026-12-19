@@ -22,3 +22,6 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.scripts]
+bootstrap = "dht_peer_finder.bootstrap_cli:main"
